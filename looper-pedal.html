@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8" />
+<title>Browser Looper Pedal</title>
+<style>
+  body {
+    font-family: system-ui, sans-serif;
+    background: #111;
+    color: #eee;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 2em;
+  }
+  h1 { margin-bottom: 1em; }
+  button {
+    margin: 0.5em;
+    padding: 1em 1.5em;
+    border: none;
+    border-radius: 0.5em;
+    font-size: 1.1em;
+    background: #333;
+    color: #fff;
+    cursor: pointer;
+  }
+  button.recording { background: crimson; }
+  button.playing { background: seagreen; }
+  #status { margin-top: 1em; color: #ccc; }
+</style>
+
+<h1>Looper Pedal 🎵</h1>
+<div>
+  <button id="record">● Record</button>
+  <button id="play" disabled>▶️ Play</button>
+  <button id="stop" disabled>⏹ Stop</button>
+  <button id="clear" disabled>🗑 Clear</button>
+</div>
+<p id="status">Allow microphone access to start.</p>
+
+<script>
+let audioCtx, mediaStream, recorder, chunks = []
+let loopBuffer = null
+let loopSource = null
+let isRecording = false
+let startTime = 0
+
+const recordBtn = document.getElementById('record')
+const playBtn = document.getElementById('play')
+const stopBtn = document.getElementById('stop')
+const clearBtn = document.getElementById('clear')
+const statusEl = document.getElementById('status')
+
+async function init() {
+  audioCtx = new AudioContext()
+  mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+  statusEl.textContent = "Ready to record!"
+}
+
+recordBtn.onclick = () => {
+  if (isRecording) stopRecording()
+  else startRecording()
+}
+
+playBtn.onclick = () => {
+  if (!loopBuffer) return
+  playBtn.disabled = true
+  stopBtn.disabled = false
+  recordBtn.disabled = true
+  clearBtn.disabled = true
+  playBtn.classList.add('playing')
+  startLoop()
+}
+
+stopBtn.onclick = stopAll
+clearBtn.onclick = clearLoop
+
+function startRecording() {
+  recorder = new MediaRecorder(mediaStream)
+  chunks = []
+  recorder.ondataavailable = e => chunks.push(e.data)
+  recorder.onstop = async () => {
+    const blob = new Blob(chunks, { type: 'audio/webm' })
+    const arrayBuffer = await blob.arrayBuffer()
+    loopBuffer = await audioCtx.decodeAudioData(arrayBuffer)
+    playBtn.disabled = false
+    clearBtn.disabled = false
+    statusEl.textContent = `Recorded ${loopBuffer.duration.toFixed(2)} s loop.`
+  }
+  recorder.start()
+  isRecording = true
+  recordBtn.classList.add('recording')
+  recordBtn.textContent = "⏺ Stop Rec"
+  playBtn.disabled = true
+  stopBtn.disabled = true
+  clearBtn.disabled = true
+  statusEl.textContent = "Recording..."
+}
+
+function stopRecording() {
+  isRecording = false
+  recordBtn.classList.remove('recording')
+  recordBtn.textContent = "● Record"
+  recorder.stop()
+  statusEl.textContent = "Processing loop..."
+}
+
+function startLoop() {
+  loopSource = audioCtx.createBufferSource()
+  loopSource.buffer = loopBuffer
+  loopSource.loop = true
+  loopSource.connect(audioCtx.destination)
+  loopSource.start()
+  statusEl.textContent = "Looping..."
+}
+
+function stopAll() {
+  if (loopSource) loopSource.stop()
+  loopSource = null
+  playBtn.disabled = false
+  stopBtn.disabled = true
+  recordBtn.disabled = false
+  clearBtn.disabled = false
+  playBtn.classList.remove('playing')
+  statusEl.textContent = "Stopped."
+}
+
+function clearLoop() {
+  loopBuffer = null
+  playBtn.disabled = true
+  clearBtn.disabled = true
+  statusEl.textContent = "Cleared loop."
+}
+
+init().catch(e => {
+  console.error(e)
+  statusEl.textContent = "Microphone access denied."
+})
+</script>
+</html>
