@@ -1,78 +1,125 @@
 <!DOCTYPE html>
 <html lang="en">
 <meta charset="utf-8" />
-<title>Browser Looper Pedal</title>
+<title>Browser Looper Pedal + Trim</title>
 <style>
+  :root { color-scheme: dark; }
   body {
     font-family: system-ui, sans-serif;
-    background: #111;
-    color: #eee;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 2em;
+    background: #111; color: #eee; margin: 0; padding: 1rem 1.25rem 2rem;
+    display: grid; gap: 1rem; justify-items: center;
   }
-  h1 { margin-bottom: 1em; }
-  button {
-    margin: 0.5em;
-    padding: 1em 1.5em;
-    border: none;
-    border-radius: 0.5em;
-    font-size: 1.1em;
-    background: #333;
-    color: #fff;
-    cursor: pointer;
+  h1 { margin: 0.25rem 0 0.5rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.5rem; justify-content: center; }
+  button, input[type="number"], input[type="range"] {
+    background: #2b2b2b; color: #fff; border: 1px solid #3a3a3a; border-radius: 8px;
+    padding: 0.65rem 0.9rem; font-size: 1rem;
   }
+  button:disabled { opacity: 0.5 }
   button.recording { background: crimson; }
   button.playing { background: seagreen; }
-  #status { margin-top: 1em; color: #ccc; }
+  .panel {
+    width: min(960px, 95vw);
+    background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 12px;
+    padding: 0.75rem 1rem; box-shadow: 0 0 0 1px #000 inset;
+  }
+  #status { color: #bbb; margin-top: 0.5rem; text-align: center; }
+  #waveWrap { position: relative; user-select: none; }
+  #wave {
+    width: 100%; height: 160px; display: block; background: #0e0e0e;
+    border-radius: 10px; border: 1px solid #2a2a2a;
+  }
+  .handle {
+    position: absolute; top: 0; bottom: 0; width: 2px; background: #ffcc00;
+    box-shadow: 0 0 0 2px rgba(255,204,0,0.25);
+  }
+  .shade {
+    position: absolute; top: 0; bottom: 0; background: rgba(255,255,0,0.08);
+    border-top: 1px dashed rgba(255,204,0,0.3);
+    border-bottom: 1px dashed rgba(255,204,0,0.3);
+  }
+  .labels { display: flex; gap: 1rem; justify-content: center; align-items: center; flex-wrap: wrap; }
+  .labels > * { display: flex; gap: 0.4rem; align-items: center; }
+  .small { font-size: 0.9rem; color: #aaa; }
 </style>
 
-<h1>Looper Pedal 🎵</h1>
-<div>
-  <button id="record">● Record</button>
-  <button id="play" disabled>▶️ Play</button>
-  <button id="stop" disabled>⏹ Stop</button>
-  <button id="clear" disabled>🗑 Clear</button>
+<h1>Looper Pedal 🎵 + Trimming</h1>
+
+<div class="panel">
+  <div class="row">
+    <button id="record">● Record</button>
+    <button id="play" disabled>▶️ Play</button>
+    <button id="stop" disabled>⏹ Stop</button>
+    <button id="clear" disabled>🗑 Clear</button>
+  </div>
+  <div class="row">
+    <button id="commit" disabled>✂️ Commit Trim (add tiny fades)</button>
+    <button id="snapZero" disabled>🔎 Snap to zero crossings</button>
+    <label class="small">Fade (ms)
+      <input id="fadeMs" type="number" min="0" max="40" step="1" value="5" style="width:5rem">
+    </label>
+  </div>
+  <p id="status">Allow microphone access to start.</p>
 </div>
-<p id="status">Allow microphone access to start.</p>
+
+<div id="waveWrap" class="panel" style="padding:0.75rem">
+  <canvas id="wave" width="1200" height="160"></canvas>
+  <div id="shade" class="shade" style="display:none"></div>
+  <div id="inHandle" class="handle" style="display:none"></div>
+  <div id="outHandle" class="handle" style="display:none"></div>
+  <div class="labels" style="margin-top:0.6rem">
+    <span><strong>In</strong> <input id="inSec" type="number" min="0" step="0.01" value="0" style="width:6rem"></span>
+    <span><strong>Out</strong> <input id="outSec" type="number" min="0" step="0.01" value="0" style="width:6rem"></span>
+    <span class="small">Length: <span id="selLen">0.00</span> s</span>
+  </div>
+</div>
 
 <script>
 let audioCtx, mediaStream, recorder, chunks = []
 let loopBuffer = null
 let loopSource = null
 let isRecording = false
-let startTime = 0
 
+// Trim state
+let loopIn = 0, loopOut = 0
 const recordBtn = document.getElementById('record')
 const playBtn = document.getElementById('play')
 const stopBtn = document.getElementById('stop')
 const clearBtn = document.getElementById('clear')
+const commitBtn = document.getElementById('commit')
+const snapBtn = document.getElementById('snapZero')
+const fadeMsInput = document.getElementById('fadeMs')
 const statusEl = document.getElementById('status')
 
+const wave = document.getElementById('wave')
+const ctx2d = wave.getContext('2d', { alpha: false })
+const wrap = document.getElementById('waveWrap')
+const shade = document.getElementById('shade')
+const inHandle = document.getElementById('inHandle')
+const outHandle = document.getElementById('outHandle')
+const inSecInput = document.getElementById('inSec')
+const outSecInput = document.getElementById('outSec')
+const selLenEl = document.getElementById('selLen')
+
+let dragTarget = null
+let pxPerSec = 100 // will be recalculated per draw
+
 async function init() {
-  audioCtx = new AudioContext()
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)()
   mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
-  statusEl.textContent = "Ready to record!"
+  statusEl.textContent = "Ready to record! Hit ● Record, then set In/Out to tighten the loop."
 }
+init().catch(e => { console.error(e); statusEl.textContent = "Microphone access denied."; });
 
-recordBtn.onclick = () => {
-  if (isRecording) stopRecording()
-  else startRecording()
-}
-
-playBtn.onclick = () => {
-  if (!loopBuffer) return
-  playBtn.disabled = true
-  stopBtn.disabled = false
-  recordBtn.disabled = true
-  clearBtn.disabled = true
-  playBtn.classList.add('playing')
-  startLoop()
-}
-
+// --- UI wiring ---
+recordBtn.onclick = () => isRecording ? stopRecording() : startRecording()
+playBtn.onclick = () => startLoop()
 stopBtn.onclick = stopAll
 clearBtn.onclick = clearLoop
+commitBtn.onclick = commitTrim
+snapBtn.onclick = snapToZeroCrossings
+inSecInput.oninput = () => { loopIn = clamp(+inSecInput.value, 0, loopBuffer?.duration || 0); ensureOrder(); updateTrimUI(); }
+outSecInput.oninput = () => { loopOut = clamp(+outSecInput.value, 0, loopBuffer?.duration || 0); ensureOrder(); updateTrimUI(); }
 
 function startRecording() {
   recorder = new MediaRecorder(mediaStream)
@@ -81,10 +128,17 @@ function startRecording() {
   recorder.onstop = async () => {
     const blob = new Blob(chunks, { type: 'audio/webm' })
     const arrayBuffer = await blob.arrayBuffer()
+    // Decode to PCM
     loopBuffer = await audioCtx.decodeAudioData(arrayBuffer)
+    loopIn = 0
+    loopOut = loopBuffer.duration
     playBtn.disabled = false
     clearBtn.disabled = false
-    statusEl.textContent = `Recorded ${loopBuffer.duration.toFixed(2)} s loop.`
+    commitBtn.disabled = false
+    snapBtn.disabled = false
+    statusEl.textContent = `Recorded ${loopBuffer.duration.toFixed(2)} s. Drag the handles or edit times to trim.`
+    drawWave()
+    updateTrimUI()
   }
   recorder.start()
   isRecording = true
@@ -93,6 +147,8 @@ function startRecording() {
   playBtn.disabled = true
   stopBtn.disabled = true
   clearBtn.disabled = true
+  commitBtn.disabled = true
+  snapBtn.disabled = true
   statusEl.textContent = "Recording..."
 }
 
@@ -101,25 +157,36 @@ function stopRecording() {
   recordBtn.classList.remove('recording')
   recordBtn.textContent = "● Record"
   recorder.stop()
-  statusEl.textContent = "Processing loop..."
+  statusEl.textContent = "Processing recording…"
 }
 
 function startLoop() {
+  if (!loopBuffer) return
+  if (loopSource) { try { loopSource.stop() } catch {} }
   loopSource = audioCtx.createBufferSource()
   loopSource.buffer = loopBuffer
   loopSource.loop = true
+  loopSource.loopStart = loopIn
+  loopSource.loopEnd = loopOut
   loopSource.connect(audioCtx.destination)
-  loopSource.start()
-  statusEl.textContent = "Looping..."
+  loopSource.start(0, loopIn)
+  playBtn.disabled = true
+  stopBtn.disabled = false
+  recordBtn.disabled = true
+  clearBtn.disabled = true
+  commitBtn.disabled = false
+  playBtn.classList.add('playing')
+  statusEl.textContent = `Looping ${ (loopOut - loopIn).toFixed(2) } s…`
 }
 
 function stopAll() {
-  if (loopSource) loopSource.stop()
+  if (loopSource) { try { loopSource.stop() } catch {} }
   loopSource = null
   playBtn.disabled = false
   stopBtn.disabled = true
   recordBtn.disabled = false
   clearBtn.disabled = false
+  commitBtn.disabled = !loopBuffer
   playBtn.classList.remove('playing')
   statusEl.textContent = "Stopped."
 }
@@ -128,12 +195,183 @@ function clearLoop() {
   loopBuffer = null
   playBtn.disabled = true
   clearBtn.disabled = true
-  statusEl.textContent = "Cleared loop."
+  commitBtn.disabled = true
+  snapBtn.disabled = true
+  inHandle.style.display = outHandle.style.display = shade.style.display = "none"
+  ctx2d.clearRect(0,0,wave.width,wave.height)
+  inSecInput.value = outSecInput.value = "0"
+  selLenEl.textContent = "0.00"
+  statusEl.textContent = "Cleared."
 }
 
-init().catch(e => {
-  console.error(e)
-  statusEl.textContent = "Microphone access denied."
+// --- Trim helpers ---
+function updateTrimUI() {
+  if (!loopBuffer) return
+  inSecInput.value = loopIn.toFixed(3)
+  outSecInput.value = loopOut.toFixed(3)
+  selLenEl.textContent = (loopOut - loopIn).toFixed(2)
+
+  const rect = wave.getBoundingClientRect()
+  const width = rect.width
+  pxPerSec = width / loopBuffer.duration
+  const xIn = Math.round(loopIn * pxPerSec)
+  const xOut = Math.round(loopOut * pxPerSec)
+
+  inHandle.style.display = outHandle.style.display = shade.style.display = "block"
+  inHandle.style.left = (wave.offsetLeft + xIn) + "px"
+  outHandle.style.left = (wave.offsetLeft + xOut) + "px"
+
+  shade.style.left = (wave.offsetLeft + xIn) + "px"
+  shade.style.width = Math.max(2, xOut - xIn) + "px"
+  shade.style.top = wave.offsetTop + "px"
+  shade.style.height = wave.offsetHeight + "px"
+
+  // If playing, update live loop points too
+  if (loopSource) {
+    loopSource.loopStart = loopIn
+    loopSource.loopEnd = loopOut
+  }
+}
+
+// Commit the selection: copy samples into a new buffer and add tiny fades
+function commitTrim() {
+  if (!loopBuffer) return
+  const start = Math.max(0, Math.min(loopIn, loopBuffer.duration))
+  const end = Math.max(start, Math.min(loopOut, loopBuffer.duration))
+  const fadeMs = clamp(+fadeMsInput.value || 0, 0, 100)
+  loopBuffer = makeTrimmedBuffer(loopBuffer, start, end, fadeMs)
+  loopIn = 0; loopOut = loopBuffer.duration
+  statusEl.textContent = `Trimmed to ${loopBuffer.duration.toFixed(2)} s (fades ${fadeMs} ms).`
+  drawWave()
+  updateTrimUI()
+}
+
+// Try to move in/out to nearest zero crossing to reduce clicks
+function snapToZeroCrossings() {
+  if (!loopBuffer) return
+  const sr = loopBuffer.sampleRate
+  const win = Math.floor(sr * 0.02) // 20ms search window
+  loopIn = findZero(loopBuffer, loopIn, win)
+  loopOut = findZero(loopBuffer, loopOut, win)
+  ensureOrder()
+  statusEl.textContent = "Snapped in/out to nearest zero crossings."
+  updateTrimUI()
+}
+
+// Find nearest sample where waveform crosses zero (simple heuristic)
+function findZero(buffer, sec, windowSamples) {
+  const ch = buffer.getChannelData(0)
+  const idx = Math.round(sec * buffer.sampleRate)
+  let best = idx, minAmp = Math.abs(ch[idx] || 0)
+  const lo = Math.max(1, idx - windowSamples), hi = Math.min(ch.length - 1, idx + windowSamples)
+  for (let i = lo; i < hi; i++) {
+    const a = ch[i-1], b = ch[i]
+    // zero-cross when sign changes; prefer exact or minimal amplitude
+    if ((a <= 0 && b >= 0) || (a >= 0 && b <= 0)) {
+      return i / buffer.sampleRate
+    }
+    const amp = Math.abs(b)
+    if (amp < minAmp) { minAmp = amp; best = i }
+  }
+  return best / buffer.sampleRate
+}
+
+function ensureOrder() {
+  if (!loopBuffer) return
+  const dur = loopBuffer.duration
+  loopIn = clamp(loopIn, 0, dur)
+  loopOut = clamp(loopOut, 0, dur)
+  if (loopOut - loopIn < 0.01) loopOut = Math.min(dur, loopIn + 0.01)
+}
+
+// Copy selection into a new buffer and apply short linear fades at edges
+function makeTrimmedBuffer(src, startSec, endSec, fadeMs=5) {
+  const sr = src.sampleRate
+  const chs = src.numberOfChannels
+  const start = Math.round(startSec * sr)
+  const end = Math.round(endSec * sr)
+  const len = Math.max(1, end - start)
+  const dst = audioCtx.createBuffer(chs, len, sr)
+  for (let c = 0; c < chs; c++) {
+    const s = src.getChannelData(c)
+    const d = dst.getChannelData(c)
+    d.set(s.subarray(start, end))
+    // fades
+    const fadeSamples = Math.min(Math.round((fadeMs/1000)*sr), Math.floor(len/2))
+    for (let i = 0; i < fadeSamples; i++) {
+      d[i] *= i / fadeSamples               // fade in
+      d[len - 1 - i] *= i / fadeSamples     // fade out
+    }
+  }
+  return dst
+}
+
+function clamp(v, lo, hi){ return Math.max(lo, Math.min(hi, v)) }
+
+// --- Waveform drawing ---
+function drawWave() {
+  if (!loopBuffer) { ctx2d.clearRect(0,0,wave.width,wave.height); return }
+  const w = wave.width, h = wave.height
+  ctx2d.fillStyle = "#0e0e0e"; ctx2d.fillRect(0,0,w,h)
+
+  const ch = loopBuffer.getChannelData(0)
+  const samplesPerPixel = Math.max(1, Math.floor(ch.length / w))
+  ctx2d.strokeStyle = "#5ec27a"
+  ctx2d.lineWidth = 1
+  ctx2d.beginPath()
+  for (let x=0; x<w; x++){
+    const start = x * samplesPerPixel
+    let min = 1, max = -1
+    for (let i=0; i<samplesPerPixel; i++){
+      const s = ch[start+i] || 0
+      if (s < min) min = s
+      if (s > max) max = s
+    }
+    const y1 = (1 - (max*0.9 + 1) / 2) * h
+    const y2 = (1 - (min*0.9 + 1) / 2) * h
+    ctx2d.moveTo(x, y1); ctx2d.lineTo(x, y2)
+  }
+  ctx2d.stroke()
+}
+
+// --- Mouse/drag for handles ---
+wrap.addEventListener('mousedown', onDown)
+window.addEventListener('mousemove', onMove)
+window.addEventListener('mouseup', onUp)
+window.addEventListener('resize', () => { if (loopBuffer){ drawWave(); updateTrimUI(); } })
+
+function onDown(e){
+  if (!loopBuffer) return
+  const rect = wave.getBoundingClientRect()
+  const x = e.clientX - rect.left
+  const width = rect.width
+  const t = (x / width) * loopBuffer.duration
+  const distIn = Math.abs(t - loopIn)
+  const distOut = Math.abs(t - loopOut)
+  dragTarget = (distIn < distOut) ? 'in' : 'out'
+  setTimeFromX(dragTarget, x, rect.width)
+}
+function onMove(e){
+  if (!dragTarget || !loopBuffer) return
+  const rect = wave.getBoundingClientRect()
+  const x = clamp(e.clientX - rect.left, 0, rect.width)
+  setTimeFromX(dragTarget, x, rect.width)
+}
+function onUp(){ dragTarget = null }
+
+function setTimeFromX(which, x, width){
+  const t = (x / width) * loopBuffer.duration
+  if (which === 'in') loopIn = t; else loopOut = t
+  ensureOrder()
+  updateTrimUI()
+}
+
+// Keyboard nudging (←/→ adjust in; Shift for out; Alt=smaller step)
+window.addEventListener('keydown', (e) => {
+  if (!loopBuffer) return
+  const base = e.altKey ? 0.001 : 0.01
+  if (e.key === 'ArrowLeft') { loopIn -= base; if (e.shiftKey) loopOut -= base; ensureOrder(); updateTrimUI(); }
+  if (e.key === 'ArrowRight'){ loopIn += base; if (e.shiftKey) loopOut += base; ensureOrder(); updateTrimUI(); }
 })
 </script>
 </html>
